@@ -110,14 +110,46 @@ export async function readFile(gh: GitHubClient, repo: string, path: string): Pr
   }
 }
 
+export interface OrgProfile {
+  login: string;
+  name: string | null;
+  description: string | null;
+  blog: string | null;
+  location: string | null;
+  public_repos?: number;
+  html_url?: string;
+  updated_at?: string | null;
+}
+
 export interface OrgRepo {
   name: string;
   description: string | null;
   archived: boolean;
   private: boolean;
+  html_url?: string;
+  language?: string | null;
+  topics?: string[];
+  default_branch?: string;
+  pushed_at?: string | null;
+}
+
+export async function orgProfile(gh: GitHubClient, org: string): Promise<OrgProfile> {
+  return gh.get<OrgProfile>(`/orgs/${org}`);
 }
 
 export async function orgRepos(gh: GitHubClient, org: string): Promise<OrgRepo[]> {
   const repos = await gh.get<OrgRepo[]>(`/orgs/${org}/repos?per_page=100&type=all&sort=full_name`);
-  return repos.map(({ name, description, archived, private: isPrivate }) => ({ name, description, archived, private: isPrivate }));
+  return repos.map(
+    ({ name, description, archived, private: isPrivate, html_url, language, topics, default_branch, pushed_at }) => ({
+      name,
+      description,
+      archived,
+      private: isPrivate,
+      html_url,
+      language,
+      topics,
+      default_branch,
+      pushed_at,
+    }),
+  );
 }

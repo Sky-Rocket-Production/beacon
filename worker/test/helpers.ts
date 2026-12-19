@@ -1,11 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-export const MIGRATION_SQL = readFileSync(
-  fileURLToPath(new URL("../migrations/0001_init.sql", import.meta.url)),
-  "utf8",
-);
+const migrationsDir = fileURLToPath(new URL("../migrations", import.meta.url));
+export const MIGRATION_SQL = readdirSync(migrationsDir)
+  .filter((file) => file.endsWith(".sql"))
+  .sort()
+  .map((file) => readFileSync(`${migrationsDir}/${file}`, "utf8"))
+  .join("\n");
 
 function normalize(value: unknown): unknown {
   if (value === undefined) return null;

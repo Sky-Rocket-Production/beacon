@@ -8,6 +8,9 @@ SKY_ROCKET_APP_INSTALLATION_ID = "189909404"
 SKY_ROCKET_OAUTH_CLIENT_ID = "Iv23lipz88pZ4oeQZGnT"
 PUBLIC_URL = "https://skyrocket-beacon.skyrocket-beacon.workers.dev"
 
+[triggers]
+crons = ["* * * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "skyrocket-beacon"
