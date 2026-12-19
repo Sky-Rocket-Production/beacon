@@ -32,6 +32,11 @@ interface HarnessOptions {
   modelResponse?: (call: ModelCall) => Response | Promise<Response>;
 }
 
+interface WalletDispatch {
+  auth: string;
+  body: { ref: string; inputs: Record<string, string> };
+}
+
 function makeHarness(options: HarnessOptions = {}) {
   clearTokenCache();
   const db = freshDb();
@@ -40,6 +45,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const deleted: Array<{ chat_id: string; message_id: number }> = [];
   const githubReads: string[] = [];
   const modelCalls: ModelCall[] = [];
+  const walletDispatches: WalletDispatch[] = [];
   const admins = (options.admins ?? ["tpc-pascal"]).map((login) => login.toLowerCase());
   const members = (options.members ?? []).map((login) => login.toLowerCase());
   const repos: OrgRepo[] = options.repos ?? [
@@ -47,6 +53,8 @@ function makeHarness(options: HarnessOptions = {}) {
     { name: "old-module", description: null, archived: true, private: false },
   ];
   const state = {
+    roleError: false,
+    dispatchStatus: 204,
     deleteError: false,
     deleteFailures: new Set<number>(),
     contextError: false,
@@ -138,7 +146,16 @@ function makeHarness(options: HarnessOptions = {}) {
       return Response.json({ content: Buffer.from(content, "utf8").toString("base64"), encoding: "base64" });
     }
     if (url.includes("/orgs/Sky-Rocket-Production/members?role=admin")) {
+      if (state.roleError) return new Response("boom", { status: 500 });
       return Response.json(admins.map((login) => ({ login })));
+    }
+    if (url === "https://api.github.com/repos/Sky-Rocket-Production/vault/actions/workflows/wallets.yml/dispatches" && method === "POST") {
+      walletDispatches.push({
+        auth: new Headers(init?.headers).get("Authorization") ?? "",
+        body: JSON.parse(String(init?.body ?? "{}")) as WalletDispatch["body"],
+      });
+      if (state.dispatchStatus === 204) return new Response(null, { status: 204 });
+      return new Response("dispatch denied", { status: state.dispatchStatus });
     }
     if (url.includes("/orgs/Sky-Rocket-Production/members/")) {
       const login = decodeURIComponent(url.split("/members/")[1]).toLowerCase();
@@ -199,13 +216,22 @@ function makeHarness(options: HarnessOptions = {}) {
     assert.equal(res.status, 200);
   }
 
-  return { db, env, sent, deleted, githubReads, modelCalls, state, post, message, callback, restore };
+  return { db, env, sent, deleted, githubReads, modelCalls, walletDispatches, state, post, message, callback, restore };
 }
 
 function seedTelegramUser(
   db: D1Database,
   telegramId: string,
-  fields: { github_login?: string; role?: Role; onboarding_state?: "start" | "github" | "model" | "ready"; active_endpoint_id?: string | null; usage_date?: string; usage_count?: number } = {},
+  fields: {
+    github_login?: string;
+    role?: Role;
+    onboarding_state?: "start" | "github" | "model" | "ready";
+    active_endpoint_id?: string | null;
+    pending_action?: string | null;
+    pending_expires_at?: string | null;
+    usage_date?: string;
+    usage_count?: number;
+  } = {},
 ) {
   return (async () => {
     const user = await ensureTelegramUser(db, telegramId);
@@ -323,7 +349,7 @@ test("onboarding goes start, GitHub login, role, model, ready and the bot relays
     await h.callback(CHAT, "check");
     const ready = h.sent.at(-1)!;
     assert.match(ready.text, /You are ready, @tpc-pascal \(owner\)/);
-    assert.deepEqual(ready.reply_markup?.inline_keyboard[1].map((button) => button.callback_data), ["org"]);
+    assert.deepEqual(ready.reply_markup?.inline_keyboard[1].map((button) => button.callback_data), ["wallets", "org"]);
 
     const readyRow = await h.db
       .prepare("SELECT message_id FROM ephemeral_messages WHERE message_id = ?")
@@ -476,7 +502,7 @@ test("a GitHub outsider stays guest and gets no model, key page or org overview"
   }
 });
 
-test("members see the org overview and the key button sends a one-time link", async () => {
+test("members see the org overview, owners get wallet actions, and the key button sends a one-time link", async () => {
   const h = makeHarness({ admins: ["tpc-pascal"], members: ["member"] });
   const MEMBER = 9005;
   const OWNER = 9006;
@@ -530,11 +556,160 @@ test("members see the org overview and the key button sends a one-time link", as
       { label: "o", base_url: "https://api.example.com", model: "m1", api_key: "sk-owner" },
     );
     await h.callback(OWNER, "check");
-    assert.deepEqual(h.sent.at(-1)!.reply_markup?.inline_keyboard[1].map((button) => button.callback_data), ["org"]);
+    assert.deepEqual(h.sent.at(-1)!.reply_markup?.inline_keyboard[1].map((button) => button.callback_data), ["wallets", "org"]);
   } finally {
     h.restore();
   }
 });
+
+test("an owner requests wallet add and remove through the vault workflow without touching the model", async () => {
+  const h = makeHarness();
+  const CHAT = 9007;
+  try {
+    const user = await seedTelegramUser(h.db, String(CHAT), {
+      github_login: "tpc-pascal",
+      role: "owner",
+      onboarding_state: "ready",
+    });
+    await addEndpoint(h.env, user, { label: "m", base_url: "https://api.example.com", model: "m1", api_key: "sk-owner" });
+
+    await h.callback(CHAT, "wallets");
+    const menu = h.sent.at(-1)!;
+    assert.match(menu.text, /Wallet changes open a pull request in vault for review/);
+    assert.deepEqual(menu.reply_markup?.inline_keyboard[0].map((button) => button.callback_data), ["wallet_add", "wallet_remove"]);
+    assert.equal(menu.reply_markup?.inline_keyboard[1][0].callback_data, "cancel");
+
+    await h.callback(CHAT, "wallet_add");
+    assert.match(h.sent.at(-1)!.text, /Send the chain and public address/);
+    let fresh = (await getUserByTelegramId(h.db, String(CHAT)))!;
+    assert.equal(fresh.pending_action, "wallet_add");
+    assert.ok(fresh.pending_expires_at && Date.parse(fresh.pending_expires_at) > Date.now());
+
+    await h.message(CHAT, "not a wallet");
+    assert.match(h.sent.at(-1)!.text, /Send the chain and public address separated by a space/);
+    assert.equal(h.walletDispatches.length, 0);
+    assert.equal(h.modelCalls.length, 0, "pending wallet input never goes to the model");
+
+    const address = "0x" + "a".repeat(40);
+    await h.message(CHAT, `EVM ${address}`);
+    assert.equal(h.walletDispatches.length, 1);
+    assert.equal(h.walletDispatches[0].auth, "Bearer installation-token");
+    assert.deepEqual(h.walletDispatches[0].body, {
+      ref: "main",
+      inputs: { action: "add", chain: "evm", address },
+    });
+    assert.match(h.sent.at(-1)!.text, /Requested adding the evm address\./);
+    assert.match(h.sent.at(-1)!.text, /pull request; merging it is the approval/);
+    fresh = (await getUserByTelegramId(h.db, String(CHAT)))!;
+    assert.equal(fresh.pending_action, null);
+    assert.equal(h.modelCalls.length, 0);
+
+    await h.callback(CHAT, "wallet_remove");
+    await h.message(CHAT, "SOLANA");
+    assert.equal(h.walletDispatches.length, 2);
+    assert.deepEqual(h.walletDispatches[1].body, {
+      ref: "main",
+      inputs: { action: "remove", chain: "solana" },
+    });
+    assert.match(h.sent.at(-1)!.text, /Requested removing the solana address\./);
+    fresh = (await getUserByTelegramId(h.db, String(CHAT)))!;
+    assert.equal(fresh.pending_action, null);
+    assert.equal(h.modelCalls.length, 0);
+
+    const auditRows = await h.db.prepare("SELECT action, outcome FROM audit WHERE user_id = ? ORDER BY id").bind(user.id).all<{ action: string; outcome: string }>();
+    assert.deepEqual(
+      auditRows.results.filter((row) => row.action.startsWith("wallet ")).map((row) => ({ action: row.action, outcome: row.outcome })),
+      [
+        { action: "wallet add", outcome: "evm requested" },
+        { action: "wallet remove", outcome: "solana requested" },
+      ],
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("wallet requests fail closed for non-owners, role lookup errors and dispatch errors", async () => {
+  const h = makeHarness();
+  const MEMBER = 9008;
+  const OWNER = 9009;
+  const address = "0x" + "b".repeat(40);
+  try {
+    const member = await seedTelegramUser(h.db, String(MEMBER), {
+      github_login: "member",
+      role: "member",
+      onboarding_state: "ready",
+    });
+    await h.callback(MEMBER, "wallets");
+    assert.equal(h.sent.at(-1)!.text, "Only an organization owner can request wallet changes.");
+    await updateUser(h.db, member.id, { pending_action: "wallet_add", pending_expires_at: new Date(Date.now() + 60_000).toISOString() });
+    await h.message(MEMBER, `evm ${address}`);
+    assert.equal(h.walletDispatches.length, 0);
+    assert.equal((await getUserByTelegramId(h.db, String(MEMBER)))!.pending_action, null);
+    assert.match(h.sent.at(-1)!.text, /Only an organization owner/);
+
+    await seedTelegramUser(h.db, String(OWNER), {
+      github_login: "tpc-pascal",
+      role: "owner",
+      onboarding_state: "ready",
+    });
+    h.state.roleError = true;
+    await h.callback(OWNER, "wallet_add");
+    assert.equal(h.sent.at(-1)!.text, "Could not verify your role right now. Try again.");
+    assert.equal((await getUserByTelegramId(h.db, String(OWNER)))!.pending_action, null);
+
+    h.state.roleError = false;
+    h.state.dispatchStatus = 403;
+    await h.callback(OWNER, "wallet_add");
+    await h.message(OWNER, `evm ${address}`);
+    assert.equal(h.sent.at(-1)!.text, "Could not start the wallet pull request right now. Try again later.");
+    const owner = (await getUserByTelegramId(h.db, String(OWNER)))!;
+    assert.equal(owner.pending_action, null);
+    const failures = await h.db
+      .prepare("SELECT action, outcome FROM audit WHERE user_id = ? AND action = 'wallet add'")
+      .bind(owner.id)
+      .all<{ action: string; outcome: string }>();
+    assert.equal(failures.results.length, 1);
+    assert.match(failures.results[0].outcome, /github POST .* failed: 403/);
+    assert.ok(!failures.results[0].outcome.includes("installation-token"));
+  } finally {
+    h.restore();
+  }
+});
+
+test("expired wallet input falls through to chat and cancel clears a pending request", async () => {
+  const h = makeHarness();
+  const CHAT = 9010;
+  try {
+    const user = await seedTelegramUser(h.db, String(CHAT), {
+      github_login: "tpc-pascal",
+      role: "owner",
+      onboarding_state: "ready",
+      pending_action: "wallet_add",
+      pending_expires_at: new Date(Date.now() - 1000).toISOString(),
+    });
+    await addEndpoint(h.env, user, { label: "m", base_url: "https://api.example.com", model: "m1", api_key: "sk-owner" });
+    await h.message(CHAT, "hello");
+    assert.equal(h.walletDispatches.length, 0);
+    assert.equal(h.modelCalls.length, 1);
+    assert.equal(h.sent.at(-1)!.text, "answer from m1");
+    assert.equal((await getUserByTelegramId(h.db, String(CHAT)))!.pending_action, null);
+
+    await h.callback(CHAT, "wallet_remove");
+    assert.equal((await getUserByTelegramId(h.db, String(CHAT)))!.pending_action, "wallet_remove");
+    await h.callback(CHAT, "cancel");
+    assert.equal(h.sent.at(-1)!.text, "Cancelled.");
+    assert.equal((await getUserByTelegramId(h.db, String(CHAT)))!.pending_action, null);
+
+    await h.callback(CHAT, "wallet_add");
+    await h.message(CHAT, "/start");
+    assert.equal((await getUserByTelegramId(h.db, String(CHAT)))!.pending_action, null);
+    assert.match(h.sent.at(-1)!.text, /You are ready/);
+  } finally {
+    h.restore();
+  }
+});
+
 
 test("bot UI bubbles are ephemeral and vanish on callback, next message or after the TTL while model answers stay", async () => {
   const h = makeHarness({ admins: ["tpc-pascal"] });
@@ -592,6 +767,7 @@ test("bot UI bubbles are ephemeral and vanish on callback, next message or after
     h.restore();
   }
 });
+
 
 test("every chat model gets live organization context and sees changes on the next message", async () => {
   const h = makeHarness({

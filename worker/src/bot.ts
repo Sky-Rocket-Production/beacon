@@ -24,6 +24,12 @@ import {
 } from "./telegram.ts";
 import { ensureTelegramUser, getUserById, nextOnboardingState, updateUser, type OnboardingState, type UserRow } from "./users.ts";
 import { ORG_NAME, githubPromptView, modelView, readyView, startView } from "./views.ts";
+import {
+  parseWalletAdd,
+  parseWalletRemove,
+  requestWalletChange,
+  WALLET_PENDING_TTL_MS,
+} from "./wallet.ts";
 
 export const DAILY_LIMIT = 500;
 
@@ -54,6 +60,73 @@ async function setStage(env: Env, user: UserRow, stage: OnboardingState): Promis
 async function syncStage(env: Env, user: UserRow): Promise<UserRow> {
   if (!user.github_login) return setStage(env, user, "start");
   return setStage(env, user, nextOnboardingState(user));
+}
+
+async function clearPending(env: Env, user: UserRow): Promise<void> {
+  if (user.pending_action === null && user.pending_expires_at === null) return;
+  await updateUser(env.DB, user.id, { pending_action: null, pending_expires_at: null });
+  user.pending_action = null;
+  user.pending_expires_at = null;
+}
+
+/** Fresh GitHub role check for owner-only wallet actions; a lookup failure fails closed. */
+async function verifyOwner(env: Env, user: UserRow, chatId: string): Promise<boolean> {
+  const role = await verifyRole(env, user);
+  if (role === null) {
+    await sendEphemeral(env, chatId, user.id, "Could not verify your role right now. Try again.");
+    return false;
+  }
+  if (role !== "owner") {
+    const stage = nextOnboardingState({ ...user, role });
+    if (stage !== user.onboarding_state) {
+      await updateUser(env.DB, user.id, { onboarding_state: stage }).catch(() => {});
+      user.onboarding_state = stage;
+    }
+    await sendEphemeral(env, chatId, user.id, "Only an organization owner can request wallet changes.");
+    return false;
+  }
+  return true;
+}
+
+const CANCEL_MARKUP: TelegramReplyMarkup = { inline_keyboard: [[{ text: "Cancel", callback_data: "cancel" }]] };
+
+async function handlePendingWallet(env: Env, user: UserRow, chatId: string, text: string): Promise<boolean> {
+  const action = user.pending_action;
+  if (action !== "wallet_add" && action !== "wallet_remove") return false;
+  const expires = user.pending_expires_at ? Date.parse(user.pending_expires_at) : NaN;
+  if (!Number.isFinite(expires) || expires <= Date.now()) {
+    await clearPending(env, user);
+    return false;
+  }
+  if (!(await verifyOwner(env, user, chatId))) {
+    await clearPending(env, user);
+    return true;
+  }
+  const parsed = action === "wallet_add" ? parseWalletAdd(text) : parseWalletRemove(text);
+  if ("error" in parsed) {
+    await sendEphemeral(env, chatId, user.id, parsed.error, CANCEL_MARKUP);
+    return true;
+  }
+  try {
+    await requestWalletChange(env, parsed.change);
+  } catch (error) {
+    console.error("wallet request failed:", errorText(error));
+    await audit(env.DB, user.id, `wallet ${parsed.change.action}`, `failed: ${errorText(error)}`).catch(() => {});
+    await clearPending(env, user);
+    await sendEphemeral(env, chatId, user.id, "Could not start the wallet pull request right now. Try again later.");
+    return true;
+  }
+  const change = parsed.change;
+  await audit(env.DB, user.id, `wallet ${change.action}`, `${change.chain} requested`).catch(() => {});
+  await clearPending(env, user);
+  const what = change.action === "add" ? `adding the ${change.chain} address` : `removing the ${change.chain} address`;
+  await sendEphemeral(
+    env,
+    chatId,
+    user.id,
+    `Requested ${what}.\nThe vault workflow will open a pull request; merging it is the approval.`,
+  );
+  return true;
 }
 
 async function reply(env: Env, chatId: string, userId: number, view: { text: string; reply_markup?: TelegramReplyMarkup }): Promise<void> {
@@ -90,8 +163,15 @@ export async function handleMessage(env: Env, message: TelegramMessage): Promise
   user = await syncStage(env, user);
 
   if (commandWord(text) === "/start") {
+    await clearPending(env, user);
     await sendEntry(env, user, chat);
     return;
+  }
+
+  if (user.pending_action !== null) {
+    const consumed = await handlePendingWallet(env, user, chat, text);
+    if (consumed) return;
+    if (user.pending_action !== null) await clearPending(env, user);
   }
 
   if (!user.github_login || user.role === "guest" || !user.active_endpoint_id) {
@@ -186,6 +266,51 @@ export async function handleCallback(env: Env, query: TelegramCallbackQuery): Pr
     const fresh = (await getUserById(env.DB, user.id)) ?? user;
     user = await syncStage(env, fresh);
     await sendEntry(env, user, chatId);
+    return;
+  }
+
+  if (data === "wallets") {
+    if (!(await verifyOwner(env, user, chatId))) return;
+    await clearPending(env, user);
+    await sendEphemeral(
+      env,
+      chatId,
+      user.id,
+      "Wallet changes open a pull request in vault for review.\nOnly public receiving addresses; never send a private key or seed phrase.",
+      {
+        inline_keyboard: [
+          [
+            { text: "Add address", callback_data: "wallet_add" },
+            { text: "Remove address", callback_data: "wallet_remove" },
+          ],
+          [{ text: "Cancel", callback_data: "cancel" }],
+        ],
+      },
+    );
+    return;
+  }
+
+  if (data === "wallet_add" || data === "wallet_remove") {
+    if (!(await verifyOwner(env, user, chatId))) return;
+    const pending = nowIso(Date.now() + WALLET_PENDING_TTL_MS);
+    await updateUser(env.DB, user.id, { pending_action: data, pending_expires_at: pending });
+    user.pending_action = data;
+    user.pending_expires_at = pending;
+    await sendEphemeral(
+      env,
+      chatId,
+      user.id,
+      data === "wallet_add"
+        ? "Send the chain and public address separated by a space, for example:\nevm 0x..."
+        : "Send the chain to remove, for example:\nsolana",
+      CANCEL_MARKUP,
+    );
+    return;
+  }
+
+  if (data === "cancel") {
+    await clearPending(env, user);
+    await sendEphemeral(env, chatId, user.id, "Cancelled.");
     return;
   }
 

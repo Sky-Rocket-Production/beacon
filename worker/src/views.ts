@@ -18,7 +18,10 @@ export async function quickActions(env: Env, user: UserRow): Promise<TelegramRep
   const rows: InlineKeyboardButton[][] = [];
   const key = await keyButton(env, user);
   if (key) rows.push([key]);
-  rows.push([{ text: "Organization", callback_data: "org" }]);
+  const actions: InlineKeyboardButton[] = [];
+  if (user.role === "owner") actions.push({ text: "Wallets", callback_data: "wallets" });
+  actions.push({ text: "Organization", callback_data: "org" });
+  rows.push(actions);
   return { inline_keyboard: rows };
 }
 
