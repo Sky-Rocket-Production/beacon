@@ -1,0 +1,14 @@
+name = "skyrocket-beacon"
+main = "src/index.ts"
+compatibility_date = "2026-12-14"
+
+[vars]
+SKY_ROCKET_APP_ID = "6092741"
+SKY_ROCKET_APP_INSTALLATION_ID = "189909404"
+SKY_ROCKET_OAUTH_CLIENT_ID = "Iv23lipz88pZ4oeQZGnT"
+PUBLIC_URL = "https://skyrocket-beacon.skyrocket-beacon.workers.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "skyrocket-beacon"
+database_id = "d780c904-ef90-483e-bfd7-473eb32c20db"
