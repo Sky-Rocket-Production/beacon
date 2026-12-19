@@ -4,12 +4,14 @@ import type { Env } from "./env.ts";
 import { handleTelegramWebhook } from "./bot.ts";
 import { handleApi, keyPage } from "./console.ts";
 import { clearExpiredEphemeral } from "./ephemeral.ts";
+import { clearExpiredHistory } from "./history.ts";
 import { handleLoginCallback, handleLoginStart, loginDonePage } from "./login.ts";
 import { rememberSecret } from "./redact.ts";
 
 export default {
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(clearExpiredEphemeral(env));
+    ctx.waitUntil(clearExpiredHistory(env.DB));
   },
   async fetch(request: Request, env: Env): Promise<Response> {
     for (const value of [

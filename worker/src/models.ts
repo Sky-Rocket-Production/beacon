@@ -11,6 +11,11 @@ export interface ChatEndpoint {
   api_key: string;
 }
 
+export interface ModelTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
 const SYSTEM_PROMPT =
   "You are the private assistant for Sky-Rocket Production (https://github.com/Sky-Rocket-Production). " +
   "Answer the user's message briefly and helpfully. If you do not know something, say so instead of inventing it.";
@@ -48,7 +53,7 @@ async function readTextCapped(response: Response, maxBytes: number): Promise<str
 export async function complete(
   endpoint: ChatEndpoint,
   text: string,
-  options: { maxTokens?: number; timeoutMs?: number; system?: string } = {},
+  options: { maxTokens?: number; timeoutMs?: number; system?: string; history?: ModelTurn[] } = {},
 ): Promise<string> {
   const base = endpoint.base_url.replace(/\/+$/, "");
   const unsafe = publicUrlError(base);
@@ -63,6 +68,7 @@ export async function complete(
         model: endpoint.model,
         messages: [
           { role: "system", content: options.system ?? SYSTEM_PROMPT },
+          ...(options.history ?? []).map((turn) => ({ role: turn.role, content: turn.content })),
           { role: "user", content: text },
         ],
         stream: false,

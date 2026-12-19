@@ -14,6 +14,12 @@ export interface SessionRow {
   csrf: string;
   expires_at: string;
   created_at: string;
+  last_seen_at: string | null;
+}
+
+export interface SessionSummary {
+  count: number;
+  lastSeenAt: string | null;
 }
 
 export interface NewSession {
@@ -29,8 +35,8 @@ export async function createSession(db: D1Database, userId: number, nowMs = Date
   const expiresAt = nowIso(nowMs + SESSION_TTL_SECONDS * 1000);
   await db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(createdAt).run();
   await db
-    .prepare("INSERT INTO sessions (token_hash, user_id, csrf, expires_at, created_at) VALUES (?, ?, ?, ?, ?)")
-    .bind(await sha256Hex(token), userId, csrf, expiresAt, createdAt)
+    .prepare("INSERT INTO sessions (token_hash, user_id, csrf, expires_at, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(await sha256Hex(token), userId, csrf, expiresAt, createdAt, createdAt)
     .run();
   return { token, csrf, expiresAt };
 }
@@ -71,11 +77,30 @@ export async function loadSession(db: D1Database, request: Request, nowMs = Date
   }
   const user = await getUserById(db, session.user_id);
   if (!user) return null;
+  const seenAt = nowIso(nowMs);
+  await db.prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?").bind(seenAt, hash).run();
+  session.last_seen_at = seenAt;
   return { session, user };
 }
 
 export async function destroySession(db: D1Database, rawToken: string): Promise<void> {
   await db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sha256Hex(rawToken)).run();
+}
+
+export async function revokeUserSessions(db: D1Database, userId: number): Promise<number> {
+  const result = await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+  return Number(result.meta.changes ?? 0);
+}
+
+export async function sessionSummary(db: D1Database, userId: number, nowMs = Date.now()): Promise<SessionSummary> {
+  const row = await db
+    .prepare(
+      "SELECT COUNT(*) AS count, MAX(COALESCE(last_seen_at, created_at)) AS last_seen_at " +
+        "FROM sessions WHERE user_id = ? AND expires_at > ?",
+    )
+    .bind(userId, nowIso(nowMs))
+    .first<{ count: number; last_seen_at: string | null }>();
+  return { count: row?.count ?? 0, lastSeenAt: row?.last_seen_at ?? null };
 }
 
 export function csrfMatches(provided: string | null, expected: string): boolean {

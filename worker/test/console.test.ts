@@ -27,6 +27,10 @@ test("the key page is served as a minimal single page", async () => {
   assert.match(html, /Beacon key page/);
   assert.match(html, /\/api\/link/);
   assert.doesNotMatch(html, /\/api\/action/);
+  assert.match(html, /Web sessions:/);
+  assert.doesNotMatch(html, /\/api\/logout/);
+  assert.doesNotMatch(html, />Logout</);
+  assert.match(html, /syncSession/);
 });
 
 test("initData opens a session, exposes no keys and allows endpoint CRUD with CSRF", async () => {
@@ -143,6 +147,22 @@ test("a one-time bot link creates a session once and fails after reuse", async (
   );
   assert.equal(first.status, 200);
   assert.match(first.headers.get("Set-Cookie") ?? "", /beacon_session=/);
+  const sessionCookieHeader = (first.headers.get("Set-Cookie") ?? "").split(";")[0];
+  const secondLink = await createKeyLink(env, user.id);
+  const secondToken = new URL(secondLink!).hash.replace("#token=", "");
+  const reused = await worker.fetch(
+    new Request("https://worker.test/api/link", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: sessionCookieHeader },
+      body: JSON.stringify({ token: secondToken }),
+    }),
+    env,
+  );
+  assert.equal(reused.status, 200);
+  const reusedBody = (await reused.json()) as { sessions: number };
+  assert.equal(reusedBody.sessions, 1);
+  const sessionCount = await db.prepare("SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?").bind(user.id).first<{ count: number }>();
+  assert.equal(sessionCount?.count, 1, "reopening the key page reuses the existing web session");
   const second = await worker.fetch(
     new Request("https://worker.test/api/link", {
       method: "POST",
@@ -162,6 +182,10 @@ test("cookie sessions work and logout clears them", async () => {
   const headers = { Cookie: sessionCookie(session.token), "X-CSRF-Token": session.csrf };
   const me = await worker.fetch(new Request("https://worker.test/api/me", { headers }), env);
   assert.equal(me.status, 200);
+  const meData = (await me.json()) as { sessions: number; session: { created_at: string; last_seen_at: string } };
+  assert.equal(meData.sessions, 1);
+  assert.ok(meData.session.created_at);
+  assert.ok(meData.session.last_seen_at);
   const out = await worker.fetch(new Request("https://worker.test/api/logout", { method: "POST", headers }), env);
   assert.equal(out.status, 200);
   assert.match(out.headers.get("Set-Cookie") ?? "", /Max-Age=0/);

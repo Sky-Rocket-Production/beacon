@@ -1,18 +1,20 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import type { Env } from "./env.ts";
-import { audit } from "./audit.ts";
+import { audit, listAudit } from "./audit.ts";
 import { buildOrgContext } from "./context.ts";
 import { safeEqual } from "./crypto.ts";
 import { nowIso } from "./db.ts";
 import { getActiveEndpoint } from "./endpoints.ts";
-import { clearChatEphemeral, sendEphemeral } from "./ephemeral.ts";
+import { clearChatEphemeral, clearOtherEphemeral, editEphemeral, sendEphemeral } from "./ephemeral.ts";
 import { client, orgRepos, type OrgRepo } from "./github.ts";
+import { clearHistory, listHistory, recentHistory, recordChat } from "./history.ts";
 import { createKeyLink } from "./links.ts";
 import { botLoginUrl } from "./login.ts";
 import { complete } from "./models.ts";
 import { errorText } from "./redact.ts";
 import { githubCreds, refreshRole, verifyRole } from "./roles.ts";
+import { revokeUserSessions, sessionSummary } from "./session.ts";
 import {
   answerCallbackQuery,
   send,
@@ -23,7 +25,7 @@ import {
   type TelegramUpdate,
 } from "./telegram.ts";
 import { ensureTelegramUser, getUserById, nextOnboardingState, updateUser, type OnboardingState, type UserRow } from "./users.ts";
-import { ORG_NAME, githubPromptView, modelView, readyView, startView } from "./views.ts";
+import { BACK_MARKUP, ORG_NAME, accountView, activityView, githubPromptView, historyView, logoutConfirmView, modelView, readyView, startView } from "./views.ts";
 import {
   parseWalletAdd,
   parseWalletRemove,
@@ -70,10 +72,10 @@ async function clearPending(env: Env, user: UserRow): Promise<void> {
 }
 
 /** Fresh GitHub role check for owner-only wallet actions; a lookup failure fails closed. */
-async function verifyOwner(env: Env, user: UserRow, chatId: string): Promise<boolean> {
+async function verifyOwner(env: Env, user: UserRow, chatId: string, panelId?: number): Promise<boolean> {
   const role = await verifyRole(env, user);
   if (role === null) {
-    await sendEphemeral(env, chatId, user.id, "Could not verify your role right now. Try again.");
+    await showEphemeral(env, chatId, user.id, "Could not verify your role right now. Try again.", BACK_MARKUP, panelId);
     return false;
   }
   if (role !== "owner") {
@@ -82,13 +84,11 @@ async function verifyOwner(env: Env, user: UserRow, chatId: string): Promise<boo
       await updateUser(env.DB, user.id, { onboarding_state: stage }).catch(() => {});
       user.onboarding_state = stage;
     }
-    await sendEphemeral(env, chatId, user.id, "Only an organization owner can request wallet changes.");
+    await showEphemeral(env, chatId, user.id, "Only an organization owner can request wallet changes.", BACK_MARKUP, panelId);
     return false;
   }
   return true;
 }
-
-const CANCEL_MARKUP: TelegramReplyMarkup = { inline_keyboard: [[{ text: "Cancel", callback_data: "cancel" }]] };
 
 async function handlePendingWallet(env: Env, user: UserRow, chatId: string, text: string): Promise<boolean> {
   const action = user.pending_action;
@@ -104,7 +104,7 @@ async function handlePendingWallet(env: Env, user: UserRow, chatId: string, text
   }
   const parsed = action === "wallet_add" ? parseWalletAdd(text) : parseWalletRemove(text);
   if ("error" in parsed) {
-    await sendEphemeral(env, chatId, user.id, parsed.error, CANCEL_MARKUP);
+    await sendEphemeral(env, chatId, user.id, parsed.error, BACK_MARKUP);
     return true;
   }
   try {
@@ -113,7 +113,7 @@ async function handlePendingWallet(env: Env, user: UserRow, chatId: string, text
     console.error("wallet request failed:", errorText(error));
     await audit(env.DB, user.id, `wallet ${parsed.change.action}`, `failed: ${errorText(error)}`).catch(() => {});
     await clearPending(env, user);
-    await sendEphemeral(env, chatId, user.id, "Could not start the wallet pull request right now. Try again later.");
+    await sendEphemeral(env, chatId, user.id, "Could not start the wallet pull request right now. Try again later.", BACK_MARKUP);
     return true;
   }
   const change = parsed.change;
@@ -125,28 +125,48 @@ async function handlePendingWallet(env: Env, user: UserRow, chatId: string, text
     chatId,
     user.id,
     `Requested ${what}.\nThe vault workflow will open a pull request; merging it is the approval.`,
+    BACK_MARKUP,
   );
   return true;
 }
 
-async function reply(env: Env, chatId: string, userId: number, view: { text: string; reply_markup?: TelegramReplyMarkup }): Promise<void> {
-  await sendEphemeral(env, chatId, userId, view.text, view.reply_markup);
+async function showEphemeral(
+  env: Env,
+  chatId: string,
+  userId: number,
+  text: string,
+  replyMarkup?: TelegramReplyMarkup,
+  panelId?: number,
+): Promise<void> {
+  if (panelId !== undefined) await editEphemeral(env, chatId, userId, panelId, text, replyMarkup);
+  else await sendEphemeral(env, chatId, userId, text, replyMarkup);
 }
 
-async function sendEntry(env: Env, user: UserRow, chatId: string): Promise<void> {
+/** Edit the live panel in place for callbacks, or send a new ephemeral bubble for messages. */
+async function reply(
+  env: Env,
+  chatId: string,
+  userId: number,
+  view: { text: string; reply_markup?: TelegramReplyMarkup },
+  panelId?: number,
+): Promise<void> {
+  await showEphemeral(env, chatId, userId, view.text, view.reply_markup, panelId);
+}
+
+async function sendEntry(env: Env, user: UserRow, chatId: string, panelId?: number): Promise<void> {
   if (!user.github_login) {
-    await reply(env, chatId, user.id, startView());
+    await reply(env, chatId, user.id, startView(), panelId);
     return;
   }
   if (user.role === "guest") {
-    await reply(env, chatId, user.id, githubPromptView(user, await botLoginUrl(env, user.id), true));
+    await reply(env, chatId, user.id, githubPromptView(user, await botLoginUrl(env, user.id), true), panelId);
     return;
   }
   if (!user.active_endpoint_id) {
-    await reply(env, chatId, user.id, await modelView(env, user));
+    await reply(env, chatId, user.id, await modelView(env, user), panelId);
     return;
   }
-  await reply(env, chatId, user.id, await readyView(env, user));
+  await reply(env, chatId, user.id, await readyView(env, user), panelId);
 }
 
 export async function handleMessage(env: Env, message: TelegramMessage): Promise<void> {
@@ -189,27 +209,29 @@ export async function handleMessage(env: Env, message: TelegramMessage): Promise
   const today = nowIso().slice(0, 10);
   const used = user.usage_date === today ? user.usage_count : 0;
   if (used >= DAILY_LIMIT) {
-    await sendEphemeral(env, chat, user.id, `Daily limit of ${DAILY_LIMIT} messages reached. Try again tomorrow.`);
+    await sendEphemeral(env, chat, user.id, `Daily limit of ${DAILY_LIMIT} messages reached. Try again tomorrow.`, BACK_MARKUP);
     return;
   }
 
   await sendChatAction(env.TELEGRAM_BOT_TOKEN, chat, "typing").catch(() => {});
   const system = await buildOrgContext(env, user);
+  const history = await recentHistory(env.DB, user.id);
   let answer: string;
   try {
     answer = await complete(
       { base_url: endpoint.base_url, model: endpoint.model, api_key: endpoint.api_key },
       text,
-      { system },
+      { system, history },
     );
   } catch (error) {
     console.error("chat relay failed:", errorText(error));
     await audit(env.DB, user.id, "chat error", errorText(error)).catch(() => {});
-    await sendEphemeral(env, chat, user.id, chatErrorText(error));
+    await sendEphemeral(env, chat, user.id, chatErrorText(error), BACK_MARKUP);
     return;
   }
   await updateUser(env.DB, user.id, { usage_date: today, usage_count: used + 1 });
   await send(env.TELEGRAM_BOT_TOKEN, chat, answer);
+  await recordChat(env.DB, user.id, text, answer).catch((error) => console.error("history save failed:", errorText(error)));
 }
 
 export function formatOrgRepos(repos: OrgRepo[]): string {
@@ -222,22 +244,22 @@ export function formatOrgRepos(repos: OrgRepo[]): string {
   return `${ORG_NAME} repositories (${repos.length}):\n${lines.join("\n")}`;
 }
 
-async function handleOrg(env: Env, user: UserRow, chatId: string): Promise<void> {
+async function handleOrg(env: Env, user: UserRow, chatId: string, panelId?: number): Promise<void> {
   const role = await verifyRole(env, user);
   if (role === null) {
-    await sendEphemeral(env, chatId, user.id, "Could not verify your role right now. Try again.");
+    await showEphemeral(env, chatId, user.id, "Could not verify your role right now. Try again.", BACK_MARKUP, panelId);
     return;
   }
   if (role === "guest") {
-    await sendEphemeral(env, chatId, user.id, `Only ${ORG_NAME} members can view the organization overview.`);
+    await showEphemeral(env, chatId, user.id, `Only ${ORG_NAME} members can view the organization overview.`, BACK_MARKUP, panelId);
     return;
   }
   try {
     const repos = await orgRepos(client(githubCreds(env)), ORG_NAME);
-    await sendEphemeral(env, chatId, user.id, formatOrgRepos(repos));
+    await showEphemeral(env, chatId, user.id, formatOrgRepos(repos), BACK_MARKUP, panelId);
   } catch (error) {
     console.error("org overview failed:", errorText(error));
-    await sendEphemeral(env, chatId, user.id, "Could not load the organization overview right now.");
+    await showEphemeral(env, chatId, user.id, "Could not load the organization overview right now.", BACK_MARKUP, panelId);
   }
 }
 
@@ -249,7 +271,9 @@ export async function handleCallback(env: Env, query: TelegramCallbackQuery): Pr
   const chatId = String(query.message?.chat?.id ?? sender);
   const data = query.data ?? "";
   const clickedMessageId = typeof query.message?.message_id === "number" ? query.message.message_id : undefined;
-  await clearChatEphemeral(env, chatId, clickedMessageId).catch(() => {});
+  const panelId = clickedMessageId;
+  if (panelId !== undefined) await clearOtherEphemeral(env, chatId, panelId).catch(() => {});
+  else await clearChatEphemeral(env, chatId).catch(() => {});
 
   let user = await ensureTelegramUser(env.DB, String(sender));
   await refreshRole(env, user);
@@ -258,21 +282,21 @@ export async function handleCallback(env: Env, query: TelegramCallbackQuery): Pr
   if (data === "start") {
     user = await setStage(env, user, "github");
     const url = await botLoginUrl(env, user.id);
-    await reply(env, chatId, user.id, githubPromptView(user, url, false));
+    await reply(env, chatId, user.id, githubPromptView(user, url, false), panelId);
     return;
   }
 
   if (data === "check") {
     const fresh = (await getUserById(env.DB, user.id)) ?? user;
     user = await syncStage(env, fresh);
-    await sendEntry(env, user, chatId);
+    await sendEntry(env, user, chatId, panelId);
     return;
   }
 
   if (data === "wallets") {
-    if (!(await verifyOwner(env, user, chatId))) return;
+    if (!(await verifyOwner(env, user, chatId, panelId))) return;
     await clearPending(env, user);
-    await sendEphemeral(
+    await showEphemeral(
       env,
       chatId,
       user.id,
@@ -283,55 +307,118 @@ export async function handleCallback(env: Env, query: TelegramCallbackQuery): Pr
             { text: "Add address", callback_data: "wallet_add" },
             { text: "Remove address", callback_data: "wallet_remove" },
           ],
-          [{ text: "Cancel", callback_data: "cancel" }],
+          [{ text: "Back", callback_data: "back" }],
         ],
       },
+      panelId,
     );
     return;
   }
 
   if (data === "wallet_add" || data === "wallet_remove") {
-    if (!(await verifyOwner(env, user, chatId))) return;
+    if (!(await verifyOwner(env, user, chatId, panelId))) return;
     const pending = nowIso(Date.now() + WALLET_PENDING_TTL_MS);
     await updateUser(env.DB, user.id, { pending_action: data, pending_expires_at: pending });
     user.pending_action = data;
     user.pending_expires_at = pending;
-    await sendEphemeral(
+    await showEphemeral(
       env,
       chatId,
       user.id,
       data === "wallet_add"
         ? "Send the chain and public address separated by a space, for example:\nevm 0x..."
         : "Send the chain to remove, for example:\nsolana",
-      CANCEL_MARKUP,
+      BACK_MARKUP,
+      panelId,
     );
     return;
   }
 
-  if (data === "cancel") {
+  if (data === "back" || data === "cancel") {
     await clearPending(env, user);
-    await sendEphemeral(env, chatId, user.id, "Cancelled.");
+    await sendEntry(env, user, chatId, panelId);
     return;
   }
 
   if (data === "key") {
     if (!user.github_login || user.role === "guest") {
-      await sendEntry(env, user, chatId);
+      await sendEntry(env, user, chatId, panelId);
       return;
     }
     const url = await createKeyLink(env, user.id);
     if (!url) {
-      await sendEphemeral(env, chatId, user.id, "The key page is not configured yet.");
+      await showEphemeral(env, chatId, user.id, "The key page is not configured yet.", BACK_MARKUP, panelId);
       return;
     }
-    await sendEphemeral(env, chatId, user.id, "Open the key page to manage your model endpoint:", {
-      inline_keyboard: [[{ text: "Open key page", url }]],
-    });
+    await showEphemeral(
+      env,
+      chatId,
+      user.id,
+      "Open the key page to manage your model endpoint:",
+      {
+        inline_keyboard: [
+          [{ text: "Open key page", url }],
+          [{ text: "Back", callback_data: "back" }],
+        ],
+      },
+      panelId,
+    );
     return;
   }
 
   if (data === "org") {
-    await handleOrg(env, user, chatId);
+    await handleOrg(env, user, chatId, panelId);
+    return;
+  }
+
+  if (data === "account") {
+    const sessions = await sessionSummary(env.DB, user.id);
+    await reply(env, chatId, user.id, accountView(user, sessions), panelId);
+    return;
+  }
+
+  if (data === "activity") {
+    const rows = await listAudit(env.DB, user.id, 10);
+    await reply(env, chatId, user.id, activityView(rows), panelId);
+    return;
+  }
+
+  if (data === "logout") {
+    if (!user.github_login) {
+      await sendEntry(env, user, chatId, panelId);
+      return;
+    }
+    await reply(env, chatId, user.id, logoutConfirmView(), panelId);
+    return;
+  }
+
+  if (data === "logout_yes") {
+    const revoked = await revokeUserSessions(env.DB, user.id);
+    await env.DB.prepare("DELETE FROM links WHERE user_id = ?").bind(user.id).run();
+    await env.DB.prepare("DELETE FROM oauth_states WHERE user_id = ?").bind(user.id).run();
+    await updateUser(env.DB, user.id, {
+      github_login: null,
+      role: "guest",
+      role_checked_at: null,
+      onboarding_state: "start",
+      pending_action: null,
+      pending_expires_at: null,
+    });
+    await audit(env.DB, user.id, "logout", `bot logout; ${revoked} web session(s) revoked`).catch(() => {});
+    await reply(env, chatId, user.id, startView(), panelId);
+    return;
+  }
+
+  if (data === "history") {
+    const messages = await listHistory(env.DB, user.id);
+    await reply(env, chatId, user.id, historyView(messages), panelId);
+    return;
+  }
+
+  if (data === "history_clear") {
+    const deleted = await clearHistory(env.DB, user.id);
+    await audit(env.DB, user.id, "history clear", `${deleted} message(s) deleted`).catch(() => {});
+    await showEphemeral(env, chatId, user.id, "Chat history cleared.", BACK_MARKUP, panelId);
     return;
   }
 }

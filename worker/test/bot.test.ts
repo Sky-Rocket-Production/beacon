@@ -5,6 +5,7 @@ import worker from "../src/index.ts";
 import { DAILY_LIMIT } from "../src/bot.ts";
 import { addEndpoint, deleteEndpoint, setActiveEndpoint } from "../src/endpoints.ts";
 import { clearTokenCache, type OrgRepo } from "../src/github.ts";
+import { createSession, sessionCookie } from "../src/session.ts";
 import { ensureTelegramUser, getUserByTelegramId, updateUser, type Role } from "../src/users.ts";
 import { freshDb, stubFetch, testEnv } from "./helpers.ts";
 
@@ -15,6 +16,7 @@ interface Sent {
   reply_markup?: {
     inline_keyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>>;
   };
+  deleted?: boolean;
 }
 
 interface ModelCall {
@@ -105,8 +107,24 @@ function makeHarness(options: HarnessOptions = {}) {
         if (state.deleteError || state.deleteFailures.has(messageId)) {
           return Response.json({ ok: false, description: "delete failed" });
         }
-        deleted.push({ chat_id: String(body.chat_id), message_id: messageId });
+        const chatId = String(body.chat_id);
+        const existing = sent.find((item) => !item.deleted && item.chat_id === chatId && item.message_id === messageId);
+        if (existing) existing.deleted = true;
+        deleted.push({ chat_id: chatId, message_id: messageId });
         return Response.json({ ok: true, result: true });
+      }
+      if (methodName === "editMessageText") {
+        const messageId = Number(body.message_id);
+        const chatId = String(body.chat_id);
+        const text = String(body.text ?? "");
+        const existing = sent.find((item) => !item.deleted && item.chat_id === chatId && item.message_id === messageId);
+        if (existing) {
+          existing.text = text;
+          existing.reply_markup = body.reply_markup;
+        } else {
+          sent.push({ message_id: messageId, chat_id: chatId, text, reply_markup: body.reply_markup });
+        }
+        return Response.json({ ok: true, result: { message_id: messageId } });
       }
       if (methodName === "sendChatAction" || methodName === "answerCallbackQuery") {
         return Response.json({ ok: true, result: true });
@@ -205,11 +223,15 @@ function makeHarness(options: HarnessOptions = {}) {
   }
 
   async function callback(chatId: number, data: string, fromId = chatId): Promise<void> {
+    const clickable = sent.filter(
+      (item) => !item.deleted && item.chat_id === String(chatId) && item.reply_markup?.inline_keyboard.length,
+    );
+    const panel = clickable.at(-1);
     const res = await post({
       callback_query: {
         id: `cb-${updateId}`,
         from: { id: fromId, username: "tester" },
-        message: { message_id: 10, chat: { id: chatId, type: "private" } },
+        message: { message_id: panel?.message_id ?? 10, chat: { id: chatId, type: "private" } },
         data,
       },
     });
@@ -316,6 +338,13 @@ test("onboarding goes start, GitHub login, role, model, ready and the bot relays
     );
     assert.equal(callback.status, 303);
     assert.equal(callback.headers.get("Location"), "/login/done?status=ok");
+    const botLoginCookie = (callback.headers.get("Set-Cookie") ?? "").split(";")[0];
+    assert.match(botLoginCookie, /^beacon_session=/);
+    const webMe = await worker.fetch(new Request("https://worker.test/api/me", { headers: { Cookie: botLoginCookie } }), h.env);
+    assert.equal(webMe.status, 200);
+    const webMeBody = (await webMe.json()) as { user: { github: string; role: string } };
+    assert.equal(webMeBody.user.github, "tpc-pascal");
+    assert.equal(webMeBody.user.role, "owner");
     const signedIn = h.sent.at(-1)!;
     assert.match(signedIn.text, /Signed in as @tpc-pascal · role: owner/);
     assert.match(signedIn.text, /add a model endpoint on the key page/);
@@ -432,6 +461,7 @@ test("the daily usage limit stops further model calls", async () => {
     await h.message(CHAT, "one more");
     assert.equal(h.modelCalls.length, 0);
     assert.match(h.sent.at(-1)!.text, new RegExp(`Daily limit of ${DAILY_LIMIT}`));
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
   } finally {
     h.restore();
   }
@@ -452,6 +482,7 @@ test("model failures get a short safe message and an audit entry without secrets
     await h.message(CHAT, "hello");
     const failure = h.sent.at(-1)!;
     assert.equal(failure.text, "The model endpoint failed (HTTP 401). Check the key page.");
+    assert.equal(failure.reply_markup?.inline_keyboard[0][0].callback_data, "back");
     assert.ok(!failure.text.includes("sk-secret-leak"));
     const rows = await h.db.prepare("SELECT action, outcome FROM audit WHERE user_id = ?").bind(user.id).all<{ action: string; outcome: string }>();
     assert.ok(rows.results.some((row) => row.action === "chat error"));
@@ -496,6 +527,7 @@ test("a GitHub outsider stays guest and gets no model, key page or org overview"
     assert.match(h.sent.at(-1)!.text, /not a member/);
     await h.callback(CHAT, "org");
     assert.match(h.sent.at(-1)!.text, /Only Sky-Rocket-Production members/);
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
     assert.ok(h.sent.length > before);
   } finally {
     h.restore();
@@ -528,11 +560,15 @@ test("members see the org overview, owners get wallet actions, and the key butto
     assert.match(overview.text, /Sky-Rocket-Production repositories \(2\)/);
     assert.match(overview.text, /• beacon \(private\) — Thin control plane/);
     assert.match(overview.text, /• old-module \(archived\)/);
+    assert.equal(overview.reply_markup?.inline_keyboard[0][0].callback_data, "back");
+    await h.callback(MEMBER, "back");
+    assert.match(h.sent.at(-1)!.text, /You are ready, @member \(member\)/);
 
     await h.callback(MEMBER, "key");
     const keyMessage = h.sent.at(-1)!;
     const keyUrl = keyMessage.reply_markup?.inline_keyboard[0][0].url ?? "";
     assert.match(keyUrl, /^https:\/\/worker\.test\/key#token=[A-Za-z0-9_-]{43}$/);
+    assert.equal(keyMessage.reply_markup?.inline_keyboard[1][0].callback_data, "back");
     const token = keyUrl.split("#token=")[1];
     const opened = await worker.fetch(
       new Request("https://worker.test/api/link", {
@@ -577,16 +613,18 @@ test("an owner requests wallet add and remove through the vault workflow without
     const menu = h.sent.at(-1)!;
     assert.match(menu.text, /Wallet changes open a pull request in vault for review/);
     assert.deepEqual(menu.reply_markup?.inline_keyboard[0].map((button) => button.callback_data), ["wallet_add", "wallet_remove"]);
-    assert.equal(menu.reply_markup?.inline_keyboard[1][0].callback_data, "cancel");
+    assert.equal(menu.reply_markup?.inline_keyboard[1][0].callback_data, "back");
 
     await h.callback(CHAT, "wallet_add");
     assert.match(h.sent.at(-1)!.text, /Send the chain and public address/);
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
     let fresh = (await getUserByTelegramId(h.db, String(CHAT)))!;
     assert.equal(fresh.pending_action, "wallet_add");
     assert.ok(fresh.pending_expires_at && Date.parse(fresh.pending_expires_at) > Date.now());
 
     await h.message(CHAT, "not a wallet");
     assert.match(h.sent.at(-1)!.text, /Send the chain and public address separated by a space/);
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
     assert.equal(h.walletDispatches.length, 0);
     assert.equal(h.modelCalls.length, 0, "pending wallet input never goes to the model");
 
@@ -600,6 +638,7 @@ test("an owner requests wallet add and remove through the vault workflow without
     });
     assert.match(h.sent.at(-1)!.text, /Requested adding the evm address\./);
     assert.match(h.sent.at(-1)!.text, /pull request; merging it is the approval/);
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
     fresh = (await getUserByTelegramId(h.db, String(CHAT)))!;
     assert.equal(fresh.pending_action, null);
     assert.equal(h.modelCalls.length, 0);
@@ -642,6 +681,7 @@ test("wallet requests fail closed for non-owners, role lookup errors and dispatc
     });
     await h.callback(MEMBER, "wallets");
     assert.equal(h.sent.at(-1)!.text, "Only an organization owner can request wallet changes.");
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
     await updateUser(h.db, member.id, { pending_action: "wallet_add", pending_expires_at: new Date(Date.now() + 60_000).toISOString() });
     await h.message(MEMBER, `evm ${address}`);
     assert.equal(h.walletDispatches.length, 0);
@@ -656,6 +696,7 @@ test("wallet requests fail closed for non-owners, role lookup errors and dispatc
     h.state.roleError = true;
     await h.callback(OWNER, "wallet_add");
     assert.equal(h.sent.at(-1)!.text, "Could not verify your role right now. Try again.");
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
     assert.equal((await getUserByTelegramId(h.db, String(OWNER)))!.pending_action, null);
 
     h.state.roleError = false;
@@ -663,6 +704,7 @@ test("wallet requests fail closed for non-owners, role lookup errors and dispatc
     await h.callback(OWNER, "wallet_add");
     await h.message(OWNER, `evm ${address}`);
     assert.equal(h.sent.at(-1)!.text, "Could not start the wallet pull request right now. Try again later.");
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
     const owner = (await getUserByTelegramId(h.db, String(OWNER)))!;
     assert.equal(owner.pending_action, null);
     const failures = await h.db
@@ -677,7 +719,7 @@ test("wallet requests fail closed for non-owners, role lookup errors and dispatc
   }
 });
 
-test("expired wallet input falls through to chat and cancel clears a pending request", async () => {
+test("expired wallet input falls through to chat and Back clears a pending request", async () => {
   const h = makeHarness();
   const CHAT = 9010;
   try {
@@ -697,8 +739,8 @@ test("expired wallet input falls through to chat and cancel clears a pending req
 
     await h.callback(CHAT, "wallet_remove");
     assert.equal((await getUserByTelegramId(h.db, String(CHAT)))!.pending_action, "wallet_remove");
-    await h.callback(CHAT, "cancel");
-    assert.equal(h.sent.at(-1)!.text, "Cancelled.");
+    await h.callback(CHAT, "back");
+    assert.match(h.sent.at(-1)!.text, /You are ready/);
     assert.equal((await getUserByTelegramId(h.db, String(CHAT)))!.pending_action, null);
 
     await h.callback(CHAT, "wallet_add");
@@ -711,7 +753,7 @@ test("expired wallet input falls through to chat and cancel clears a pending req
 });
 
 
-test("bot UI bubbles are ephemeral and vanish on callback, next message or after the TTL while model answers stay", async () => {
+test("bot UI updates one ephemeral panel in place and vanishes on the next message while model answers stay", async () => {
   const h = makeHarness({ admins: ["tpc-pascal"] });
   const CHAT = 9011;
   try {
@@ -723,37 +765,47 @@ test("bot UI bubbles are ephemeral and vanish on callback, next message or after
     await addEndpoint(h.env, user, { label: "m", base_url: "https://api.example.com", model: "m1", api_key: "sk-owner" });
 
     await h.callback(CHAT, "org");
-    const overview = h.sent.at(-1)!;
+    const panel = h.sent.at(-1)!;
     let rows = await h.db
       .prepare("SELECT chat_id, message_id, user_id, expires_at, created_at FROM ephemeral_messages")
       .all<{ chat_id: string; message_id: number; user_id: number; expires_at: string; created_at: string }>();
     assert.equal(rows.results.length, 1);
-    assert.equal(rows.results[0].message_id, overview.message_id);
+    assert.equal(rows.results[0].message_id, panel.message_id);
     assert.equal(rows.results[0].chat_id, String(CHAT));
     assert.equal(rows.results[0].user_id, user.id);
     assert.equal(Date.parse(rows.results[0].expires_at) - Date.parse(rows.results[0].created_at), 5 * 60_000);
-    assert.deepEqual(h.deleted, [{ chat_id: String(CHAT), message_id: 10 }], "clicking a button deletes its message");
+    assert.equal(h.deleted.length, 0, "clicking a button edits its panel instead of deleting it");
+    assert.equal(h.sent.length, 1);
 
     await h.callback(CHAT, "key");
     const keyMessage = h.sent.at(-1)!;
-    assert.deepEqual(h.deleted, [
-      { chat_id: String(CHAT), message_id: 10 },
-      { chat_id: String(CHAT), message_id: overview.message_id },
-      { chat_id: String(CHAT), message_id: 10 },
-    ]);
+    assert.equal(keyMessage.message_id, panel.message_id);
+    assert.match(keyMessage.text, /Open the key page/);
+    assert.equal(keyMessage.reply_markup?.inline_keyboard[1][0].callback_data, "back");
+    assert.equal(h.sent.length, 1, "navigation edits the same bubble instead of stacking new ones");
     rows = await h.db
       .prepare("SELECT chat_id, message_id, user_id, expires_at, created_at FROM ephemeral_messages")
       .all<{ chat_id: string; message_id: number; user_id: number; expires_at: string; created_at: string }>();
-    assert.deepEqual(rows.results.map((row) => row.message_id), [keyMessage.message_id]);
+    assert.deepEqual(rows.results.map((row) => row.message_id), [panel.message_id]);
 
     await h.callback(CHAT, "check");
     const ready = h.sent.at(-1)!;
+    assert.equal(ready.message_id, panel.message_id);
     assert.match(ready.text, /You are ready/);
     rows = await h.db
       .prepare("SELECT chat_id, message_id, user_id, expires_at, created_at FROM ephemeral_messages")
       .all<{ chat_id: string; message_id: number; user_id: number; expires_at: string; created_at: string }>();
     assert.deepEqual(rows.results.map((row) => row.message_id), [ready.message_id]);
-    assert.ok(h.deleted.some((row) => row.message_id === keyMessage.message_id && row.chat_id === String(CHAT)));
+
+    await h.callback(CHAT, "account");
+    const accountPanel = h.sent.at(-1)!;
+    assert.equal(accountPanel.message_id, panel.message_id);
+    const accountButtons = accountPanel.reply_markup!.inline_keyboard.flat();
+    assert.ok(!accountButtons.some((button) => button.callback_data === "signout_web" || button.text === "Sign out web"));
+    assert.equal(accountButtons.find((button) => button.callback_data === "back")?.text, "Back");
+    await h.callback(CHAT, "back");
+    assert.equal(h.sent.at(-1)!.message_id, panel.message_id);
+    assert.match(h.sent.at(-1)!.text, /You are ready/);
 
     await h.message(CHAT, "hello");
     assert.equal(h.modelCalls.length, 1);
@@ -865,6 +917,104 @@ test("chat still answers with a clear notice when live GitHub context fails", as
     assert.match(system, /do not invent current organization details/);
     assert.ok(!system.includes("sk-fallback"));
     assert.equal(h.sent.at(-1)!.text, "answer from m1");
+  } finally {
+    h.restore();
+  }
+});
+
+test("the bot manages account sessions, keeps chat history for model memory and logs out while web follows", async () => {
+  const h = makeHarness({ admins: ["tpc-pascal"] });
+  const CHAT = 9015;
+  try {
+    const user = await seedTelegramUser(h.db, String(CHAT), {
+      github_login: "tpc-pascal",
+      role: "owner",
+      onboarding_state: "ready",
+    });
+    await addEndpoint(h.env, user, { label: "m", base_url: "https://api.example.com", model: "m1", api_key: "sk-owner" });
+    const session = await createSession(h.db, user.id);
+    const webHeaders = { Cookie: sessionCookie(session.token) };
+    assert.equal((await worker.fetch(new Request("https://worker.test/api/me", { headers: webHeaders }), h.env)).status, 200);
+
+    await h.callback(CHAT, "account");
+    const account = h.sent.at(-1)!;
+    assert.match(account.text, /GitHub: @tpc-pascal \(owner\)/);
+    assert.match(account.text, /Web sessions: 1 active/);
+    const buttons = account.reply_markup!.inline_keyboard.flat();
+    assert.equal(buttons.find((button) => button.callback_data === "activity")?.text, "Activity");
+    assert.equal(buttons.find((button) => button.callback_data === "logout")?.text, "Logout");
+    assert.equal(buttons.find((button) => button.callback_data === "back")?.text, "Back");
+    assert.ok(!buttons.some((button) => button.callback_data === "signout_web" || button.text === "Sign out web"));
+    assert.ok(!buttons.some((button) => button.text === "Re-login" || button.url), "Account does not ask for a login again");
+
+    await h.callback(CHAT, "activity");
+    const activity = h.sent.at(-1)!;
+    assert.match(activity.text, /Recent activity|No activity yet/);
+    assert.equal(activity.reply_markup?.inline_keyboard[0][0].callback_data, "account");
+    await h.callback(CHAT, "account");
+    assert.match(h.sent.at(-1)!.text, /Web sessions: 1 active/);
+    await h.callback(CHAT, "back");
+    assert.match(h.sent.at(-1)!.text, /You are ready/);
+
+    await h.message(CHAT, "first question");
+    await h.message(CHAT, "second question");
+    assert.equal(h.modelCalls.length, 2);
+    assert.deepEqual(
+      h.modelCalls[1].body.messages.map((message) => message.role),
+      ["system", "user", "assistant", "user"],
+    );
+    assert.equal(h.modelCalls[1].body.messages[1].content, "first question");
+    assert.equal(h.modelCalls[1].body.messages[2].content, "answer from m1");
+    assert.equal(h.modelCalls[1].body.messages[3].content, "second question");
+
+    await h.message(CHAT, "/start");
+    await h.callback(CHAT, "history");
+    const history = h.sent.at(-1)!;
+    assert.match(history.text, /Recent history \(4\)/);
+    assert.match(history.text, /You: second question/);
+    assert.equal(history.reply_markup?.inline_keyboard[0][0].callback_data, "history_clear");
+    assert.equal(history.reply_markup?.inline_keyboard[1][0].callback_data, "back");
+
+    const secondWeb = await createSession(h.db, user.id);
+    const secondHeaders = { Cookie: sessionCookie(secondWeb.token) };
+    assert.equal((await worker.fetch(new Request("https://worker.test/api/me", { headers: secondHeaders }), h.env)).status, 200);
+    await h.callback(CHAT, "logout");
+    assert.match(h.sent.at(-1)!.text, /Log out of Beacon\?/);
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "logout_yes");
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[1][0].callback_data, "account");
+    await h.callback(CHAT, "account");
+    assert.match(h.sent.at(-1)!.text, /GitHub: @tpc-pascal/);
+    await h.callback(CHAT, "logout");
+    await h.callback(CHAT, "logout_yes");
+    assert.match(h.sent.at(-1)!.text, /Welcome to Sky Rocket Beacon/);
+
+    const loggedOut = (await getUserByTelegramId(h.db, String(CHAT)))!;
+    assert.equal(loggedOut.github_login, null);
+    assert.equal(loggedOut.role, "guest");
+    assert.equal(loggedOut.onboarding_state, "start");
+    assert.ok(loggedOut.active_endpoint_id, "saved model endpoint is kept");
+    const kept = await h.db.prepare("SELECT COUNT(*) AS count FROM chat_messages WHERE user_id = ?").bind(user.id).first<{ count: number }>();
+    assert.equal(kept?.count, 4, "chat history is kept after logout");
+    assert.equal((await worker.fetch(new Request("https://worker.test/api/me", { headers: webHeaders }), h.env)).status, 401);
+    assert.equal((await worker.fetch(new Request("https://worker.test/api/me", { headers: secondHeaders }), h.env)).status, 401);
+    const logoutAudit = await h.db
+      .prepare("SELECT count(*) AS count FROM audit WHERE user_id = ? AND action = 'logout' AND outcome LIKE 'bot logout%'")
+      .bind(user.id)
+      .first<{ count: number }>();
+    assert.equal(logoutAudit?.count, 1);
+
+    await h.callback(CHAT, "history_clear");
+    assert.equal(h.sent.at(-1)!.text, "Chat history cleared.");
+    assert.equal(h.sent.at(-1)!.reply_markup?.inline_keyboard[0][0].callback_data, "back");
+    assert.equal(
+      (await h.db.prepare("SELECT COUNT(*) AS count FROM chat_messages WHERE user_id = ?").bind(user.id).first<{ count: number }>())?.count,
+      0,
+    );
+    const clearAudit = await h.db
+      .prepare("SELECT outcome FROM audit WHERE user_id = ? AND action = 'history clear'")
+      .bind(user.id)
+      .first<{ outcome: string }>();
+    assert.equal(clearAudit?.outcome, "4 message(s) deleted");
   } finally {
     h.restore();
   }

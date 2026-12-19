@@ -125,6 +125,7 @@ async function botNotify(
 
 async function finishBotLogin(
   env: Env,
+  request: Request,
   row: OAuthStateRow,
   code: string,
   oauthError: string | null,
@@ -191,7 +192,10 @@ async function finishBotLogin(
     const view = await modelView(env, user);
     await botNotify(env, user.id, view.text, view.reply_markup);
   }
-  return done("ok");
+  const existing = await loadSession(env.DB, request);
+  if (existing && existing.user.id === user.id) return redirect("/login/done?status=ok");
+  const session = await createSession(env.DB, user.id);
+  return redirect("/login/done?status=ok", sessionCookie(session.token));
 }
 
 /** GET /login/callback: exchange the code once, apply the GitHub role, then open a web session or notify the bot. */
@@ -203,7 +207,7 @@ export async function handleLoginCallback(env: Env, request: Request): Promise<R
   const row = await loadOAuthState(env.DB, state);
   if (!row) return redirect("/key?login=expired");
   await env.DB.prepare("DELETE FROM oauth_states WHERE state = ?").bind(state).run();
-  if (row.mode === "bot") return finishBotLogin(env, row, code, oauthError);
+  if (row.mode === "bot") return finishBotLogin(env, request, row, code, oauthError);
   if (row.mode !== "web") return redirect("/key?login=expired");
   if (row.redirect_uri !== callbackUrl(env) || !env.SKY_ROCKET_OAUTH_CLIENT_ID || !env.SKY_ROCKET_OAUTH_CLIENT_SECRET) {
     return redirect("/key?login=config");

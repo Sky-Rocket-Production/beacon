@@ -70,6 +70,22 @@ export async function deleteMessage(token: string, chatId: string, messageId: nu
   await call<boolean>(token, "deleteMessage", { chat_id: chatId, message_id: messageId });
 }
 
+export async function editMessageText(
+  token: string,
+  chatId: string,
+  messageId: number,
+  text: string,
+  replyMarkup?: TelegramReplyMarkup,
+): Promise<void> {
+  await call<unknown>(token, "editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    text: clamp(text),
+    disable_web_page_preview: true,
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+}
+
 export async function answerCallbackQuery(token: string, callbackQueryId: string, text?: string): Promise<void> {
   await call<boolean>(token, "answerCallbackQuery", {
     callback_query_id: callbackQueryId,

@@ -48,6 +48,7 @@ test("sessions live 24 hours, hash their token and are destroyed on logout", asy
   const request = new Request("https://worker.test/api/me", { headers: { Cookie: sessionCookie(session.token) } });
   const loaded = await loadSession(db, request, now + 1000);
   assert.equal(loaded?.user.id, user.id);
+  assert.equal(loaded?.session.last_seen_at, "2026-12-19T10:00:01Z");
   assert.ok(csrfMatches(session.csrf, loaded!.session.csrf));
   assert.ok(!csrfMatches("wrong", loaded!.session.csrf));
   assert.equal(await loadSession(db, request, now + 25 * 60 * 60 * 1000), null);

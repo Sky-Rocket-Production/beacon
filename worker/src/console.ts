@@ -2,7 +2,8 @@
 
 import type { Env } from "./env.ts";
 import { audit } from "./audit.ts";
-import { csrfMatches, clearSessionCookie, createSession, destroySession, loadSession, readCookie, SESSION_COOKIE, sessionCookie, verifyInitData } from "./session.ts";
+import { nowIso } from "./db.ts";
+import { csrfMatches, clearSessionCookie, createSession, destroySession, loadSession, readCookie, SESSION_COOKIE, sessionCookie, sessionSummary, verifyInitData } from "./session.ts";
 import { consumeKeyLink } from "./links.ts";
 import {
   addEndpoint,
@@ -15,11 +16,17 @@ import { errorText } from "./redact.ts";
 import { refreshRole } from "./roles.ts";
 import { ensureTelegramUser, getUserById, type UserRow } from "./users.ts";
 
+interface SessionInfo {
+  created_at: string;
+  last_seen_at: string;
+}
+
 interface Caller {
   user: UserRow;
   csrf: string;
   setCookie?: string;
   sessionToken?: string;
+  session: SessionInfo;
 }
 
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -40,6 +47,10 @@ async function authenticate(env: Env, request: Request, allowInitData: boolean, 
       user: loaded.user,
       csrf: loaded.session.csrf,
       sessionToken: readCookie(request, SESSION_COOKIE) ?? undefined,
+      session: {
+        created_at: loaded.session.created_at,
+        last_seen_at: loaded.session.last_seen_at ?? loaded.session.created_at,
+      },
     };
   }
   if (!allowInitData) return null;
@@ -50,12 +61,26 @@ async function authenticate(env: Env, request: Request, allowInitData: boolean, 
   const user = await ensureTelegramUser(env.DB, String(tg.id));
   await refreshRole(env, user);
   const session = await createSession(env.DB, user.id, nowMs);
-  return { user, csrf: session.csrf, setCookie: sessionCookie(session.token), sessionToken: session.token };
+  const createdAt = nowIso(nowMs);
+  return {
+    user,
+    csrf: session.csrf,
+    setCookie: sessionCookie(session.token),
+    sessionToken: session.token,
+    session: { created_at: createdAt, last_seen_at: createdAt },
+  };
 }
 
-async function mePayload(env: Env, user: UserRow, csrf: string): Promise<Record<string, unknown>> {
+async function mePayload(
+  env: Env,
+  user: UserRow,
+  csrf: string,
+  session: SessionInfo,
+  nowMs: number,
+): Promise<Record<string, unknown>> {
   const fresh = (await getUserById(env.DB, user.id)) ?? user;
   const models = await listEndpoints(env.DB, fresh.id, fresh.active_endpoint_id);
+  const sessions = await sessionSummary(env.DB, fresh.id, nowMs);
   return {
     ok: true,
     csrf,
@@ -64,6 +89,8 @@ async function mePayload(env: Env, user: UserRow, csrf: string): Promise<Record<
       role: fresh.role,
       active_endpoint_id: fresh.active_endpoint_id,
     },
+    session,
+    sessions: sessions.count,
     models,
   };
 }
@@ -95,7 +122,7 @@ async function apiRoute(request: Request, env: Env, url: URL, nowMs: number): Pr
     if (method !== "GET") return json({ ok: false, error: "method not allowed" }, 405);
     const caller = await authenticate(env, request, true, nowMs);
     if (!caller) return json({ ok: false, error: "Open the key page from the bot or sign in." }, 401);
-    return json(await mePayload(env, caller.user, caller.csrf), 200, cookieHeader(caller.setCookie));
+    return json(await mePayload(env, caller.user, caller.csrf, caller.session, nowMs), 200, cookieHeader(caller.setCookie));
   }
 
   if (path === "/api/link") {
@@ -104,10 +131,23 @@ async function apiRoute(request: Request, env: Env, url: URL, nowMs: number): Pr
     const token = typeof body.token === "string" ? body.token : "";
     const user = await consumeKeyLink(env, token, nowMs);
     if (!user) return json({ ok: false, error: "This key link is invalid or expired. Ask the bot for a new one." }, 401);
+    const existing = await loadSession(env.DB, request, nowMs);
     await refreshRole(env, user);
     await audit(env.DB, user.id, "link", "key page opened from bot").catch(() => {});
+    if (existing && existing.user.id === user.id) {
+      const sessionInfo = {
+        created_at: existing.session.created_at,
+        last_seen_at: existing.session.last_seen_at ?? existing.session.created_at,
+      };
+      return json(await mePayload(env, user, existing.session.csrf, sessionInfo, nowMs), 200);
+    }
     const session = await createSession(env.DB, user.id, nowMs);
-    return json(await mePayload(env, user, session.csrf), 200, { "Set-Cookie": sessionCookie(session.token) });
+    const createdAt = nowIso(nowMs);
+    return json(
+      await mePayload(env, user, session.csrf, { created_at: createdAt, last_seen_at: createdAt }, nowMs),
+      200,
+      { "Set-Cookie": sessionCookie(session.token) },
+    );
   }
 
   if (path === "/api/logout") {
@@ -148,7 +188,7 @@ async function apiRoute(request: Request, env: Env, url: URL, nowMs: number): Pr
     const result = await addEndpoint(env, caller.user, await readJson(request));
     if (result.error !== undefined) return json({ ok: false, error: result.error }, 400, headers);
     await audit(env.DB, caller.user.id, "endpoint add", result.endpoint?.label ?? "").catch(() => {});
-    return json(await mePayload(env, caller.user, caller.csrf), 200, headers);
+    return json(await mePayload(env, caller.user, caller.csrf, caller.session, nowMs), 200, headers);
   }
 
   const id = isEndpointActive ? endpointId(path, "/active")! : endpointId(path)!;
@@ -156,18 +196,18 @@ async function apiRoute(request: Request, env: Env, url: URL, nowMs: number): Pr
     const result = await setActiveEndpoint(env, caller.user, id);
     if (result.error !== undefined) return json({ ok: false, error: result.error }, result.notFound ? 404 : 400, headers);
     await audit(env.DB, caller.user.id, "endpoint active", id).catch(() => {});
-    return json(await mePayload(env, caller.user, caller.csrf), 200, headers);
+    return json(await mePayload(env, caller.user, caller.csrf, caller.session, nowMs), 200, headers);
   }
   if (method === "DELETE") {
     const result = await deleteEndpoint(env, caller.user, id);
     if (result.error !== undefined) return json({ ok: false, error: result.error }, 404, headers);
     await audit(env.DB, caller.user.id, "endpoint delete", id).catch(() => {});
-    return json(await mePayload(env, caller.user, caller.csrf), 200, headers);
+    return json(await mePayload(env, caller.user, caller.csrf, caller.session, nowMs), 200, headers);
   }
   const result = await updateEndpoint(env, caller.user, id, await readJson(request));
   if (result.error !== undefined) return json({ ok: false, error: result.error }, result.notFound ? 404 : 400, headers);
   await audit(env.DB, caller.user.id, "endpoint update", result.endpoint?.label ?? id).catch(() => {});
-  return json(await mePayload(env, caller.user, caller.csrf), 200, headers);
+  return json(await mePayload(env, caller.user, caller.csrf, caller.session, nowMs), 200, headers);
 }
 
 export async function handleApi(request: Request, env: Env, url: URL, nowMs = Date.now()): Promise<Response | null> {
@@ -311,11 +351,22 @@ a { color: #0969da; }
     app.appendChild(title);
     if (error) app.appendChild(make('div', 'error', error));
     if (notice) app.appendChild(make('div', 'notice', notice));
-    if (!state) return;
+    if (!state) {
+      var signedOut = make('div', 'card');
+      signedOut.appendChild(make('p', '', 'Open this page from the bot key button, or sign in with GitHub.'));
+      signedOut.appendChild(loginButton('Sign in with GitHub'));
+      app.appendChild(signedOut);
+      return;
+    }
 
     var user = state.user;
     var idLine = user.github ? ('@' + user.github + ' · ' + user.role) : 'No GitHub account linked yet';
     app.appendChild(make('p', 'muted', idLine));
+    var sessionLine = 'Web sessions: ' + (state.sessions || 0);
+    if (state.session && state.session.created_at) {
+      sessionLine += ' · this session since ' + new Date(state.session.created_at).toLocaleString();
+    }
+    app.appendChild(make('p', 'muted', sessionLine));
 
     if (!user.github) {
       var box = make('div', 'card');
@@ -464,19 +515,49 @@ a { color: #0969da; }
       render();
     } catch (e) {
       state = null;
-      error = '';
-      if (e.status === 401 && !token) {
-        render();
-        var box = make('div', 'card');
-        box.appendChild(make('p', '', 'Open this page from the bot key button, or sign in with GitHub.'));
-        box.appendChild(loginButton('Sign in with GitHub'));
-        app.appendChild(box);
-      } else {
-        error = e.message;
-        render();
-      }
+      error = e.status === 401 && !token ? '' : e.message;
+      render();
     }
   }
+
+  var syncing = false;
+  async function syncSession() {
+    if (syncing) return;
+    syncing = true;
+    try {
+      var res = await fetch('/api/me', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        if (state) {
+          csrf = '';
+          state = null;
+          error = '';
+          notice = 'Session ended. Open the key page from the bot to sign in again.';
+          render();
+        }
+        return;
+      }
+      if (!res.ok) return;
+      var data = await res.json();
+      var changed = !state ||
+        state.user.github !== data.user.github ||
+        state.user.role !== data.user.role ||
+        state.user.active_endpoint_id !== data.user.active_endpoint_id ||
+        JSON.stringify(state.models) !== JSON.stringify(data.models);
+      csrf = data.csrf;
+      state = data;
+      if (changed) {
+        error = '';
+        if (!notice || notice === 'Session ended. Open the key page from the bot to sign in again.') notice = '';
+        render();
+      }
+    } catch (e) {
+    } finally {
+      syncing = false;
+    }
+  }
+  setInterval(function () { if (!document.hidden) syncSession(); }, 15000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) syncSession(); });
+  window.addEventListener('focus', syncSession);
 
   load();
 })();
