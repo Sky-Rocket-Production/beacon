@@ -73,3 +73,60 @@ export function freshDb(): D1Database {
     },
   } as unknown as D1Database;
 }
+
+import type { Env } from "../src/env.ts";
+import { generateKeyPairSync } from "node:crypto";
+
+const TEST_PRIVATE_KEY = generateKeyPairSync("rsa", { modulusLength: 2048 })
+  .privateKey.export({ type: "pkcs8", format: "pem" })
+  .toString();
+
+export function testEnv(db: D1Database, overrides: Partial<Env> = {}): Env {
+  return {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "123456:test-token",
+    TELEGRAM_WEBHOOK_SECRET: "webhook-secret",
+    MODEL_KEY_ENCRYPTION_KEY: "model-key-secret-for-tests",
+    SKY_ROCKET_APP_ID: "6092741",
+    SKY_ROCKET_APP_INSTALLATION_ID: "189909404",
+    SKY_ROCKET_APP_PRIVATE_KEY: TEST_PRIVATE_KEY,
+    SKY_ROCKET_OAUTH_CLIENT_ID: "Iv23testclient",
+    SKY_ROCKET_OAUTH_CLIENT_SECRET: "client-secret-value",
+    PUBLIC_URL: "https://worker.test",
+    ...overrides,
+  };
+}
+
+/** Build Telegram WebApp initData exactly as Telegram does. */
+export async function signInitData(fields: Record<string, string>, botToken = "123456:test-token"): Promise<string> {
+  const encoder = new TextEncoder();
+  const sign = async (keyBytes: Uint8Array, data: string): Promise<Uint8Array> => {
+    const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    return new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(data)));
+  };
+  const check = Object.entries(fields)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}=${value}`)
+    .join("\n");
+  const secret = await sign(encoder.encode("WebAppData"), botToken);
+  const hash = Array.from(await sign(secret, check))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+  return new URLSearchParams({ ...fields, hash }).toString();
+}
+
+export function stubFetch(
+  handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+): () => void {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("https://api.github.com") && !new Headers(init?.headers).has("User-Agent")) {
+      return new Response("Request forbidden by administrative rules.", { status: 403 });
+    }
+    return handler(url, init);
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = original;
+  };
+}

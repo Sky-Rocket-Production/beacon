@@ -124,3 +124,36 @@ export async function deleteUser(db: D1Database, id: number): Promise<void> {
   await db.prepare("DELETE FROM oauth_states WHERE user_id = ?").bind(id).run();
   await db.prepare("DELETE FROM users WHERE id = ?").bind(id).run();
 }
+
+export type LinkResult = { ok: true; user: UserRow } | { ok: false; error: string };
+
+/** Bind a GitHub login and role to one user, merging an orphan web-only account when it is safe. */
+export async function linkGithubIdentity(db: D1Database, userId: number, login: string, role: Role): Promise<LinkResult> {
+  let target = await getUserById(db, userId);
+  if (!target) return { ok: false, error: "User not found." };
+  const existing = await getUserByGithubLogin(db, login);
+  let active = target.active_endpoint_id;
+  if (existing && existing.id !== target.id) {
+    if (existing.telegram_id !== null) {
+      return { ok: false, error: "This GitHub account is already linked to another Telegram user." };
+    }
+    await db.prepare("UPDATE model_endpoints SET user_id = ? WHERE user_id = ?").bind(target.id, existing.id).run();
+    if (!active) active = existing.active_endpoint_id;
+    await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(existing.id).run();
+    await db.prepare("DELETE FROM links WHERE user_id = ?").bind(existing.id).run();
+    await db.prepare("DELETE FROM oauth_states WHERE user_id = ?").bind(existing.id).run();
+    await db.prepare("DELETE FROM users WHERE id = ?").bind(existing.id).run();
+    target = { ...target, active_endpoint_id: active };
+  }
+  const ts = nowIso();
+  const onboarding_state = nextOnboardingState({ ...target, github_login: login, role, active_endpoint_id: active });
+  await updateUser(db, userId, {
+    github_login: login,
+    role,
+    role_checked_at: ts,
+    active_endpoint_id: active,
+    onboarding_state,
+  });
+  const user = await getUserById(db, userId);
+  return user ? { ok: true, user } : { ok: false, error: "User not found." };
+}
